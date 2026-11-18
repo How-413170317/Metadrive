@@ -12,3 +12,4 @@ __pycache__/
 /outputs
 /videos
 curve_seed_results.csv
+/.venv311

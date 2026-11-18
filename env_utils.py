@@ -1,16 +1,22 @@
 from metadrive import MetaDriveEnv
-from stable_baselines3.common.vec_env import DummyVecEnv, VecMonitor
+from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor
 
 from config import METADRIVE_CONFIG
 
 from wrappers.turn_slowdown import TurnSlowDownWrapper
 from wrappers.squeeze_image_stack import ImagePreprocessWrapper
+from wrappers.seed_list import SeedListWrapper
 
-def make_metadrive_env(config_override=None):
+def make_metadrive_env(config_override=None, seeds=None):
     config = dict(METADRIVE_CONFIG)
 
     if config_override:
         config.update(config_override)
+
+    if seeds:
+        # MetaDrive only accepts seeds inside one contiguous range.
+        config["start_seed"] = min(seeds)
+        config["num_scenarios"] = max(seeds) - min(seeds) + 1
 
     print("num_scenarios =", config.get("num_scenarios"))
     print("start_seed =", config.get("start_seed"))
@@ -26,11 +32,25 @@ def make_metadrive_env(config_override=None):
 
     env = ImagePreprocessWrapper(env)
 
+    if seeds:
+        print(f"Training seeds ({len(seeds)}): {sorted(seeds)}")
+        env = SeedListWrapper(env, seeds)
+
     return env
 
-def build_vec_env(config_override=None):
+def build_vec_env(config_override=None, seeds=None, maps=None):
+    if maps:
+        # MetaDrive allows one engine per process, so each map runs in its own subprocess.
+        def _make_map_env(map_name):
+            override = dict(config_override or {})
+            override["map"] = map_name
+            return lambda: make_metadrive_env(override, seeds=seeds)
+
+        env = SubprocVecEnv([_make_map_env(m) for m in maps], start_method="spawn")
+        return VecMonitor(env)
+
     def _make_env():
-        return make_metadrive_env(config_override)
+        return make_metadrive_env(config_override, seeds=seeds)
 
     env = DummyVecEnv([_make_env])
     env = VecMonitor(env)

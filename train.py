@@ -129,7 +129,7 @@ def main():
         seed=args.seed,
         tensorboard_log=str(LOG_DIR),
         learning_rate=args.learning_rate if args.learning_rate is not None else 3e-4,
-        n_steps=1024,
+        n_steps=2048,
         batch_size=64,
         n_epochs=10,
         gamma=0.99,
@@ -145,7 +145,8 @@ def main():
     checkpoint_callback = CheckpointCallback(
         save_freq=args.checkpoint_freq,
         save_path=str(CHECKPOINT_DIR),
-        name_prefix="ppo_metadrive",
+        # Name checkpoints after the model so separate runs never overwrite each other.
+        name_prefix=saved_model_path(model_path).stem,
     )
     callbacks = training_callbacks(checkpoint_callback, args.timesteps)
 
