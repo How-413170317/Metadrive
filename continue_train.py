@@ -67,11 +67,52 @@ def main():
         "the route's road, e.g. drifting into oncoming lanes.",
     )
     parser.add_argument(
+        "--speed-penalty",
+        type=str,
+        default=None,
+        help="Training only: reward penalty for speeding, per block letter in km/h, e.g. "
+        "'O=31,S=31,C=31,R=36,X=36'. Each step loses --speed-penalty-coef per km/h above the limit.",
+    )
+    parser.add_argument("--speed-penalty-coef", type=float, default=0.02)
+    parser.add_argument(
+        "--speed-cap",
+        type=float,
+        default=None,
+        help="Training only: brake (throttle -0.5) whenever the car is above this speed in km/h, "
+        "so RL only has to learn steering. Distil the result with distill.py PATH@capN.",
+    )
+    parser.add_argument(
         "--mix-maps",
         nargs="+",
         default=None,
         help="Train on several maps at once, one subprocess per map (e.g. X XSSORC). "
         "Overrides --map; the last map is stored as the model's map.",
+    )
+    parser.add_argument(
+        "--height-scale",
+        type=float,
+        default=None,
+        help="Terrain height (MetaDrive default 50; 1 = flat, as used by models from "
+        "distill.py --height-scale 1 / --student-height-scale 1).",
+    )
+    parser.add_argument(
+        "--critic-warmup",
+        type=int,
+        default=0,
+        help="First train only the value head for this many steps (policy and image features frozen). "
+        "Use after distill.py, which trains the actions but not the value network.",
+    )
+    parser.add_argument(
+        "--target-kl",
+        type=float,
+        default=None,
+        help="Stop a PPO update early once the policy moved this far (approx KL, e.g. 0.02).",
+    )
+    parser.add_argument(
+        "--freeze-features",
+        action="store_true",
+        help="Keep the shared image/state feature extractor frozen during RL, so value-loss gradients "
+        "cannot change the features the policy uses.",
     )
     args = parser.parse_args()
 
@@ -87,6 +128,20 @@ def main():
     if args.out_of_route_done:
         env_config["out_of_route_done"] = True
         print("Training with out_of_route_done=True")
+    if args.speed_cap is not None:
+        if args.speed_cap <= 0:
+            raise ValueError("--speed-cap must be positive")
+        env_config["speed_cap"] = args.speed_cap
+    if args.speed_penalty:
+        limits = {}
+        for item in args.speed_penalty.split(","):
+            letter, _, kmh = item.partition("=")
+            limits[letter.strip()] = float(kmh)
+        env_config["speed_penalty"] = limits
+        env_config["speed_penalty_coef"] = args.speed_penalty_coef
+    if args.height_scale is not None:
+        env_config["height_scale"] = args.height_scale
+        print(f"Terrain height scale: {args.height_scale:g}")
 
     if args.mix_maps:
         map_name = args.mix_maps[-1]
@@ -148,7 +203,41 @@ def main():
     )
     callbacks = training_callbacks(checkpoint_callback, args.timesteps)
 
+    if args.target_kl is not None:
+        model.target_kl = args.target_kl
+        print(f"Target KL: {args.target_kl}")
+
+    policy = model.policy
+    actor_params = (list(policy.mlp_extractor.policy_net.parameters())
+                    + list(policy.action_net.parameters()) + [policy.log_std])
+    feature_params = list(policy.features_extractor.parameters())
+    if not policy.share_features_extractor:
+        feature_params += list(policy.pi_features_extractor.parameters())
+
+    def set_trainable(params, flag):
+        for p in params:
+            p.requires_grad_(flag)
+
     try:
+        if args.critic_warmup > 0:
+            print(f"Critic warm-up: training only the value head for {args.critic_warmup} steps", flush=True)
+            set_trainable(actor_params + feature_params, False)
+            model.learn(
+                total_timesteps=args.critic_warmup,
+                reset_num_timesteps=False,
+                callback=training_callbacks(CheckpointCallback(
+                    save_freq=10**9, save_path=str(CHECKPOINT_DIR), name_prefix="unused"), args.critic_warmup),
+                progress_bar=True,
+            )
+            set_trainable(actor_params, True)
+            set_trainable(feature_params, not args.freeze_features)
+            # Adam's running moments for the frozen params are still empty, so unfreezing is clean.
+            print("Critic warm-up done; training the policy", flush=True)
+        elif args.freeze_features:
+            set_trainable(feature_params, False)
+        if args.freeze_features:
+            print("Feature extractor frozen", flush=True)
+
         print("Starting PPO training and collecting environment steps...", flush=True)
         model.learn(
             total_timesteps=args.timesteps,
